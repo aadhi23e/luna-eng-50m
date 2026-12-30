@@ -1,0 +1,26 @@
+
+tokenizer:
+  name: luna-eng-50m-tokenizer
+  type: byte-level-bpe
+
+  vocab_size: 16384
+  min_frequency: 2
+
+  add_prefix_space: false
+  use_regex: true
+
+  special_tokens:
+    - "<|pad|>"
+    - "<|bos|>"
+    - "<|eos|>"
+    - "<|unk|>"
+    - "<|system|>"
+    - "<|user|>"
+    - "<|assistant|>"
+    - "<|end|>"
+
+training:
+  input_directory: data/tokenizer_corpus
+  output_directory: artifacts/tokenizer
+  text_extension: .txt
+  show_progress: true
