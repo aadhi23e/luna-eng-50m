@@ -1,0 +1,24 @@
+
+model:
+  name: luna-eng-50m
+  architecture: decoder_only_transformer
+
+  vocab_size: 16384
+  hidden_size: 512
+  num_layers: 12
+  num_heads: 8
+  intermediate_size: 2048
+  max_seq_len: 1024
+
+  positional_encoding: rope
+  rope_theta: 10000.0
+
+  normalization: rmsnorm
+  norm_eps: 0.00001
+
+  activation: gelu
+  attention: sdpa
+
+  dropout: 0.1
+  bias: false
+  tie_embeddings: true

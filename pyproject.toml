@@ -1,0 +1,45 @@
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "luna-eng-50m"
+version = "0.1.0"
+description = "An English-language 50M parameter decoder-only Transformer language model."
+readme = "README.md"
+requires-python = ">=3.12,<=3.14"
+license = { file = "LICENSE" }
+authors = [
+    { name = "aadhi" }
+]
+dependencies = [
+    "torch>=2.5",
+    "numpy>=2.0",
+    "pyyaml>=6.0",
+    "tokenizers>=0.21",
+    "datasets>=3.0",
+    "tqdm>=4.0",
+    "rich>=13.0"
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=6.0",
+    "ruff>=0.9"
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/luna_eng_50m"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 88
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

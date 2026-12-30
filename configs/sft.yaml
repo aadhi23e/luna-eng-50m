@@ -1,0 +1,26 @@
+
+model_config: configs/model.yaml
+
+training:
+  precision: fp16
+  target_global_tokens: 16384
+  gradient_checkpointing: false
+  max_grad_norm: 1.0
+
+optimizer:
+  name: adamw
+  learning_rate: 0.00003
+  min_learning_rate: 0.000003
+  betas: [0.9, 0.95]
+  eps: 0.00000001
+  weight_decay: 0.01
+
+scheduler:
+  name: cosine
+  warmup_ratio: 0.03
+
+data:
+  sequence_length: 1024
+  mask_user_tokens: true
+  mask_system_tokens: true
+  supervise_assistant_tokens: true
