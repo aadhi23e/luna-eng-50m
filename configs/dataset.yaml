@@ -1,0 +1,47 @@
+
+project:
+  name: luna-eng-50m
+  language: en
+
+tokenizer:
+  path: artifacts/tokenizer/tokenizer.json
+
+output:
+  directory: data/processed
+  train_file: train.jsonl
+  validation_file: validation.jsonl
+  stats_file: dataset_stats.json
+  dedup_database: dedup.sqlite
+
+corpus:
+  # target_tokens: 1000000
+  target_tokens: 1000000000
+  validation_fraction: 0.01
+  random_seed: 42
+
+  # Limits individual documents before tokenization.
+  min_characters: 200
+  max_characters: 100000
+  min_words: 40
+  min_alphabetic_ratio: 0.45
+
+sources:
+  - name: fineweb_edu
+    dataset_id: HuggingFaceFW/fineweb-edu
+    config: sample-10BT
+    split: train
+    text_field: text
+    url_field: metadata.url
+    license: ODC-BY
+    weight: 0.60
+    enabled: true
+
+  - name: c4
+    dataset_id: allenai/c4
+    config: en
+    split: train
+    text_field: text
+    url_field: url
+    license: ODC-BY
+    weight: 0.40
+    enabled: true

@@ -3,6 +3,7 @@ tokenizer:
   name: luna-eng-50m-tokenizer
   type: byte-level-bpe
 
+  # vocab_size: 4096
   vocab_size: 16384
   min_frequency: 2
 

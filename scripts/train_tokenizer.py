@@ -12,6 +12,23 @@ from luna_eng_50m.tokenizer import (
     train_tokenizer,
 )
 
+import json
+
+
+def iter_jsonl_texts(input_files: list[Path]) -> Iterator[str]:
+    """Stream document text from processed JSONL files."""
+
+    for path in input_files:
+        with path.open("r", encoding="utf-8") as file:
+            for line in file:
+                if not line.strip():
+                    continue
+
+                record = json.loads(line)
+                text = record.get("text")
+
+                if isinstance(text, str) and text.strip():
+                    yield text
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -94,10 +111,10 @@ def main() -> None:
     print(f"Vocabulary: {tokenizer_config['vocab_size']:,}")
 
     tokenizer = train_tokenizer(
-        texts=iter_text_files(
-            input_dir,
-            tokenizer_config["text_extension"],
-        ),
+        texts = iter_jsonl_texts([
+            Path("data/processed/train.jsonl"),
+            Path("data/processed/validation.jsonl"),
+        ]),
         output_path=output_dir / "tokenizer.json",
         vocab_size=tokenizer_config["vocab_size"],
         min_frequency=tokenizer_config["min_frequency"],
