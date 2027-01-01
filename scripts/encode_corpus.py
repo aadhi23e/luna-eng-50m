@@ -1,5 +1,5 @@
 
-"""Stream JSONL documents into resumable uint16 token shards."""
+"""Memory-conscious, resumable JSONL-to-token-shard encoder."""
 
 from __future__ import annotations
 
@@ -7,28 +7,81 @@ import argparse
 import hashlib
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import psutil
 from tokenizers import Tokenizer
+from tqdm import tqdm
 
 
-def fingerprint(path: Path) -> str:
+def file_fingerprint(path: Path) -> str:
+    """Calculate SHA256 without loading the file into memory."""
     digest = hashlib.sha256()
+
     with path.open("rb") as file:
-        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+        for chunk in iter(lambda: file.read(4 * 1024 * 1024), b""):
             digest.update(chunk)
+
     return digest.hexdigest()
 
 
-def save_checkpoint(path: Path, state: dict[str, Any]) -> None:
+def atomic_json_save(path: Path, data: dict[str, Any]) -> None:
+    """Write checkpoint atomically."""
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(
-        json.dumps(state, indent=2),
-        encoding="utf-8",
-    )
+
+    with temporary.open("w", encoding="utf-8") as file:
+        json.dump(data, file, indent=2)
+        file.flush()
+        os.fsync(file.fileno())
+
     os.replace(temporary, path)
+
+
+def load_checkpoint(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+
+    with path.open("r", encoding="utf-8") as file:
+        return json.load(file)
+
+
+def restore_shards(
+    output_dir: Path,
+    committed_sizes: list[int],
+) -> None:
+    """Remove uncommitted output and restore committed shard lengths."""
+
+    for index, size in enumerate(committed_sizes):
+        shard = output_dir / f"shard_{index:05d}.bin"
+
+        if not shard.exists():
+            raise FileNotFoundError(
+                f"Committed shard is missing: {shard}"
+            )
+
+        with shard.open("r+b") as file:
+            file.truncate(size)
+
+    expected = len(committed_sizes)
+
+    for shard in output_dir.glob("shard_*.bin"):
+        try:
+            index = int(shard.stem.split("_")[1])
+        except (IndexError, ValueError):
+            continue
+
+        if index >= expected:
+            shard.unlink()
+
+
+def save_metadata(
+    output_dir: Path,
+    metadata: dict[str, Any],
+) -> None:
+    atomic_json_save(output_dir / "metadata.json", metadata)
 
 
 def encode_split(
@@ -37,9 +90,18 @@ def encode_split(
     tokenizer: Tokenizer,
     tokenizer_hash: str,
     *,
-    batch_size: int = 256,
+    batch_size: int = 32,
+    max_batch_chars: int = 2_000_000,
     shard_tokens: int = 50_000_000,
 ) -> None:
+    """Encode one JSONL split into resumable uint16 binary shards."""
+
+    if not input_path.is_file():
+        raise FileNotFoundError(input_path)
+
+    if batch_size < 1 or max_batch_chars < 1 or shard_tokens < 1:
+        raise ValueError("Batch and shard settings must be positive.")
+
     output_dir.mkdir(parents=True, exist_ok=True)
 
     checkpoint_path = output_dir / "checkpoint.json"
@@ -47,185 +109,246 @@ def encode_split(
 
     eos_id = tokenizer.token_to_id("<|eos|>")
     if eos_id is None:
-        raise ValueError("Tokenizer does not contain <|eos|>.")
+        raise ValueError("Tokenizer is missing <|eos|>.")
 
     vocab_size = tokenizer.get_vocab_size()
-    if vocab_size > 65536:
-        raise ValueError("uint16 cannot represent this vocabulary.")
 
-    if checkpoint_path.exists():
-        state = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+    if vocab_size != 16384:
+        raise ValueError(
+            f"Expected vocabulary 16384, got {vocab_size}."
+        )
 
-        if state["tokenizer_hash"] != tokenizer_hash:
-            raise ValueError("Tokenizer changed since checkpoint.")
-        if state["input_path"] != str(input_path.resolve()):
-            raise ValueError("Checkpoint belongs to another input.")
-        if state["input_hash"] != fingerprint(input_path):
-            raise ValueError("Input JSONL changed since checkpoint.")
-        if state["batch_size"] != batch_size:
-            raise ValueError("Batch size changed since checkpoint.")
-        if state["shard_tokens"] != shard_tokens:
-            raise ValueError("Shard size changed since checkpoint.")
+    input_hash = file_fingerprint(input_path)
+    resolved_input = str(input_path.resolve())
 
-        input_offset = state["input_offset"]
-        documents = state["documents"]
-        total_tokens = state["total_tokens"]
-        shard_index = state["shard_index"]
-        shard_count = state["shard_count"]
-        shard_bytes = state["shard_bytes"]
+    config = {
+        "input_path": resolved_input,
+        "input_hash": input_hash,
+        "tokenizer_hash": tokenizer_hash,
+        "batch_size": batch_size,
+        "max_batch_chars": max_batch_chars,
+        "shard_tokens": shard_tokens,
+    }
 
-        shard_path = output_dir / f"shard_{shard_index:05d}.bin"
+    state = load_checkpoint(checkpoint_path)
 
-        if shard_path.exists():
-            with shard_path.open("r+b") as file:
-                file.truncate(shard_bytes)
-        elif shard_bytes:
-            raise FileNotFoundError(
-                f"Checkpoint shard is missing: {shard_path}"
+    if state is None:
+        existing_shards = list(output_dir.glob("shard_*.bin"))
+
+        if existing_shards:
+            raise RuntimeError(
+                "Shard files exist without a checkpoint. "
+                "Move them elsewhere or remove them before starting fresh."
             )
 
-    else:
         input_offset = 0
         documents = 0
         total_tokens = 0
-        shard_index = 0
-        shard_count = 0
-        shard_bytes = 0
+        shard_sizes: list[int] = []
 
         state = {
-            "input_path": str(input_path.resolve()),
-            "input_hash": fingerprint(input_path),
-            "tokenizer_hash": tokenizer_hash,
-            "batch_size": batch_size,
-            "shard_tokens": shard_tokens,
-            "input_offset": 0,
-            "documents": 0,
-            "total_tokens": 0,
-            "shard_index": 0,
-            "shard_count": 0,
-            "shard_bytes": 0,
+            **config,
+            "input_offset": input_offset,
+            "documents": documents,
+            "total_tokens": total_tokens,
+            "shard_sizes": shard_sizes,
         }
 
+        atomic_json_save(checkpoint_path, state)
+
+    else:
+        # These settings can safely change between batches.
+        # The checkpoint is committed only after a complete batch.
+        fixed_settings = [
+            "input_path",
+            "input_hash",
+            "tokenizer_hash",
+            "shard_tokens",
+        ]
+
+        for key in fixed_settings:
+            if state.get(key) != config.get(key):
+                raise ValueError(
+                    f"Checkpoint mismatch for {key}. "
+                    "Use the original input, tokenizer and shard size, "
+                    "or start a fresh output directory."
+                )
+
+        input_offset = int(state["input_offset"])
+        documents = int(state["documents"])
+        total_tokens = int(state["total_tokens"])
+        shard_sizes = list(state["shard_sizes"])
+
+        if input_offset < 0 or input_offset > input_path.stat().st_size:
+            raise ValueError("Invalid checkpoint input offset.")
+
+        restore_shards(output_dir, shard_sizes)
+
+    process = psutil.Process(os.getpid())
+    process.cpu_percent(interval=None)
+    psutil.cpu_percent(interval=None)
+
+    start_time = time.monotonic()
+    last_report = start_time
+
+    def commit_checkpoint(offset: int) -> None:
+        atomic_json_save(
+            checkpoint_path,
+            {
+                **config,
+                "input_offset": offset,
+                "documents": documents,
+                "total_tokens": total_tokens,
+                "shard_sizes": shard_sizes,
+            },
+        )
+
     def write_tokens(ids: list[int]) -> None:
-        nonlocal shard_index, shard_count
-        nonlocal shard_bytes, total_tokens
+        nonlocal total_tokens
 
         position = 0
 
         while position < len(ids):
-            if shard_count >= shard_tokens:
-                shard_index += 1
-                shard_count = 0
-                shard_bytes = 0
+            if not shard_sizes or (
+                shard_sizes[-1] // 2 >= shard_tokens
+            ):
+                shard_sizes.append(0)
 
-            available = shard_tokens - shard_count
+            shard_index = len(shard_sizes) - 1
+            current_tokens = shard_sizes[-1] // 2
+            available = shard_tokens - current_tokens
+
             chunk = ids[position:position + available]
 
-            shard_path = output_dir / f"shard_{shard_index:05d}.bin"
+            if not chunk:
+                raise RuntimeError("Unable to write token shard.")
+
+            if min(chunk) < 0 or max(chunk) >= vocab_size:
+                raise ValueError("Token ID outside vocabulary range.")
 
             array = np.asarray(chunk, dtype=np.uint16)
+            shard_path = output_dir / f"shard_{shard_index:05d}.bin"
 
-            mode = "ab" if shard_bytes else "wb"
+            mode = "ab" if shard_sizes[-1] else "wb"
+
             with shard_path.open(mode) as file:
                 array.tofile(file)
                 file.flush()
                 os.fsync(file.fileno())
 
-            written_bytes = array.nbytes
-            shard_bytes += written_bytes
-            shard_count += len(chunk)
+            shard_sizes[-1] += array.nbytes
             total_tokens += len(chunk)
             position += len(chunk)
 
-    with input_path.open("rb") as source:
-        source.seek(input_offset)
+    batch: list[tuple[int, str]] = []
+    batch_chars = 0
 
-        batch: list[tuple[int, str]] = []
+    def process_batch(items: list[tuple[int, str]]) -> None:
+        nonlocal documents, batch_chars
 
-        def process_batch(items: list[tuple[int, str]]) -> None:
-            nonlocal documents, input_offset
+        if not items:
+            return
 
-            if not items:
-                return
+        texts = [text for _, text in items]
 
-            texts = [text for _, text in items]
-            encodings = tokenizer.encode_batch(
-                texts,
-                add_special_tokens=False,
-            )
+        encodings = tokenizer.encode_batch(
+            texts,
+            add_special_tokens=False,
+        )
 
-            for (_, _), encoding in zip(items, encodings):
-                ids = encoding.ids + [eos_id]
-                write_tokens(ids)
-                documents += 1
+        for encoding in encodings:
+            ids = encoding.ids + [eos_id]
+            write_tokens(ids)
+            documents += 1
 
-            input_offset = items[-1][0]
-            save_checkpoint(
-                checkpoint_path,
-                {
-                    "input_path": str(input_path.resolve()),
-                    "input_hash": state["input_hash"],
-                    "tokenizer_hash": tokenizer_hash,
-                    "batch_size": batch_size,
-                    "shard_tokens": shard_tokens,
-                    "input_offset": input_offset,
-                    "documents": documents,
-                    "total_tokens": total_tokens,
-                    "shard_index": shard_index,
-                    "shard_count": shard_count,
-                    "shard_bytes": shard_bytes,
-                },
-            )
+        # All shard writes are flushed before checkpoint commit.
+        commit_checkpoint(items[-1][0])
+        batch_chars = 0
 
-        while True:
-            line = source.readline()
+    total_bytes = input_path.stat().st_size
 
-            if not line:
-                break
+    with tqdm(
+        total=total_bytes,
+        initial=input_offset,
+        desc=f"Encoding {input_path.name}",
+        unit="B",
+        unit_scale=True,
+        dynamic_ncols=True,
+    ) as progress:
 
-            next_offset = source.tell()
+        with input_path.open("rb") as source:
+            source.seek(input_offset)
 
-            if not line.strip():
-                input_offset = next_offset
-                continue
+            while True:
+                line = source.readline()
 
-            record = json.loads(line)
-            text = record.get("text")
+                if not line:
+                    break
 
-            if not isinstance(text, str) or not text.strip():
-                input_offset = next_offset
-                continue
+                next_offset = source.tell()
 
-            batch.append((next_offset, text))
+                if not line.strip():
+                    continue
 
-            if len(batch) >= batch_size:
-                process_batch(batch)
-                batch.clear()
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(
+                        f"Invalid JSON at byte offset {next_offset}: {exc}"
+                    ) from exc
 
-        process_batch(batch)
+                text = record.get("text")
 
-        # Commit trailing empty lines as well.
-        input_offset = source.tell()
+                if not isinstance(text, str) or not text.strip():
+                    continue
 
-    save_checkpoint(
-        checkpoint_path,
-        {
-            "input_path": str(input_path.resolve()),
-            "input_hash": state["input_hash"],
-            "tokenizer_hash": tokenizer_hash,
-            "batch_size": batch_size,
-            "shard_tokens": shard_tokens,
-            "input_offset": input_offset,
-            "documents": documents,
-            "total_tokens": total_tokens,
-            "shard_index": shard_index,
-            "shard_count": shard_count,
-            "shard_bytes": shard_bytes,
-        },
-    )
+                # Process before adding a document that would exceed
+                # the configured character budget.
+                if batch and (
+                    len(batch) >= batch_size
+                    or batch_chars + len(text) > max_batch_chars
+                ):
+                    process_batch(batch)
+                    batch.clear()
+
+                batch.append((next_offset, text))
+                batch_chars += len(text)
+
+                if (
+                    len(batch) >= batch_size
+                    or batch_chars >= max_batch_chars
+                ):
+                    process_batch(batch)
+                    batch.clear()
+
+                progress.update(next_offset - progress.n)
+
+                now = time.monotonic()
+
+                if now - last_report >= 1.0:
+                    memory_mb = process.memory_info().rss / (1024 ** 2)
+
+                    progress.set_postfix(
+                        documents=f"{documents:,}",
+                        tokens=f"{total_tokens:,}",
+                        cpu=f"{process.cpu_percent():.1f}%",
+                        ram=f"{memory_mb:.0f}MB",
+                        refresh=False,
+                    )
+
+                    last_report = now
+
+            process_batch(batch)
+
+            # Commit the final file position, including trailing blank lines.
+            final_offset = source.tell()
+            commit_checkpoint(final_offset)
+            progress.update(final_offset - progress.n)
+
+    elapsed = time.monotonic() - start_time
 
     metadata = {
-        "input": str(input_path),
+        "input": resolved_input,
         "documents": documents,
         "tokens": total_tokens,
         "vocab_size": vocab_size,
@@ -233,18 +356,23 @@ def encode_split(
         "eos_token_id": eos_id,
         "tokenizer_sha256": tokenizer_hash,
         "shard_tokens": shard_tokens,
+        "shard_count": len(shard_sizes),
+        "shard_sizes_bytes": shard_sizes,
+        "elapsed_seconds": round(elapsed, 2),
+        "complete": True,
     }
 
-    metadata_path.write_text(
-        json.dumps(metadata, indent=2),
-        encoding="utf-8",
-    )
+    save_metadata(output_dir, metadata)
 
+    print(f"\nCompleted: {input_path.name}")
     print(json.dumps(metadata, indent=2))
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(
+        description="Encode JSONL corpus into resumable token shards."
+    )
+
     parser.add_argument(
         "--tokenizer",
         type=Path,
@@ -265,38 +393,80 @@ def main() -> None:
         type=Path,
         default=Path("data/tokenized"),
     )
-    parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--shard-tokens", type=int, default=50_000_000)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument(
+        "--max-batch-chars",
+        type=int,
+        default=2_000_000,
+    )
+    parser.add_argument(
+        "--shard-tokens",
+        type=int,
+        default=50_000_000,
+    )
+
     args = parser.parse_args()
 
-    tokenizer = Tokenizer.from_file(str(args.tokenizer))
-    vocab_size = tokenizer.get_vocab_size()
+    for path in (args.tokenizer, args.train, args.validation):
+        if not path.is_file():
+            raise FileNotFoundError(path)
 
-    if vocab_size != 16384:
+    tokenizer = Tokenizer.from_file(str(args.tokenizer))
+
+    if tokenizer.get_vocab_size() != 16384:
         raise ValueError(
-            f"Expected 16384 vocabulary entries, got {vocab_size}. "
-            "Train and verify the final tokenizer first."
+            "The final tokenizer must have exactly 16,384 entries."
         )
 
-    tokenizer_hash = fingerprint(args.tokenizer)
+    required_specials = [
+        "<|pad|>",
+        "<|bos|>",
+        "<|eos|>",
+        "<|unk|>",
+        "<|system|>",
+        "<|user|>",
+        "<|assistant|>",
+        "<|end|>",
+    ]
+
+    special_ids = [
+        tokenizer.token_to_id(token)
+        for token in required_specials
+    ]
+
+    if None in special_ids or len(set(special_ids)) != 8:
+        raise ValueError("Special token verification failed.")
+
+    tokenizer_hash = file_fingerprint(args.tokenizer)
+
+    print("Luna corpus encoder")
+    print(f"Vocabulary: {tokenizer.get_vocab_size():,}")
+    print(f"Batch size: {args.batch_size}")
+    print(f"Maximum batch characters: {args.max_batch_chars:,}")
+    print(f"Shard limit: {args.shard_tokens:,} tokens")
+    print(f"Tokenizer SHA256: {tokenizer_hash}")
+
+    common = {
+        "tokenizer": tokenizer,
+        "tokenizer_hash": tokenizer_hash,
+        "batch_size": args.batch_size,
+        "max_batch_chars": args.max_batch_chars,
+        "shard_tokens": args.shard_tokens,
+    }
 
     encode_split(
         args.train,
         args.output / "train",
-        tokenizer,
-        tokenizer_hash,
-        batch_size=args.batch_size,
-        shard_tokens=args.shard_tokens,
+        **common,
     )
 
     encode_split(
         args.validation,
         args.output / "validation",
-        tokenizer,
-        tokenizer_hash,
-        batch_size=args.batch_size,
-        shard_tokens=args.shard_tokens,
+        **common,
     )
+
+    print("\nBoth dataset splits have been encoded.")
 
 
 if __name__ == "__main__":

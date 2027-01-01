@@ -107,9 +107,9 @@ ruff check .
 - [x] Finalize model architecture.
 - [x] Implement initial Transformer components.
 - [x] Implement parameter-count verification.
-- [ ] Build and validate byte-level BPE tokenizer.
-- [ ] Prepare and document pretraining datasets.
-- [ ] Implement tokenization and binary dataset shards.
+- [x] Build and validate byte-level BPE tokenizer.
+- [x] Prepare and document pretraining datasets.
+- [x] Implement tokenization and binary dataset shards.
 - [ ] Benchmark GPU memory and throughput.
 - [ ] Implement DDP pretraining.
 - [ ] Train and evaluate the base model.
